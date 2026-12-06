@@ -1,0 +1,125 @@
+package websocket
+
+import crypto
+import std.bytes
+import std.text
+import texts
+
+// An HTTP request as far as a WebSocket server reads it.
+struct Request {
+    // Holds the method, such as `GET`.
+    Method String
+    // Holds the path with its query, such as `/signal?x=1`.
+    Path String
+    // Holds the value of Sec-WebSocket-Key, empty when the request is not
+    // an upgrade.
+    Key String
+    // Holds the value of Origin, empty when there is none.
+    Origin String
+}
+
+// Tells how many bytes of `data` the head of an HTTP request takes, up to
+// and with the blank line; zero while it is not whole.
+fn HeadSize(data bytes.Bytes) u64 {
+    const size = lengthOf(data)
+    var at u64 = 0
+    while at + 4 <= size {
+        if byteAt(data, at) == 13 && byteAt(data, at + 1) == 10 &&
+            byteAt(data, at + 2) == 13 && byteAt(data, at + 3) == 10 {
+            return at + 4
+        }
+        at += 1
+    }
+    0
+}
+
+// The header fields an upgrade depends on.
+struct headers {
+    upgrade bool
+    connection bool
+    version bool
+    key String
+    origin String
+}
+
+fn headersOf(lines texts.List) headers {
+    var found = headers {
+        upgrade = false
+        connection = false
+        version = false
+        key = ""
+        origin = ""
+    }
+    var index = 1
+    while index < lines.Len() {
+        const line = texts.Trim(lines.At(index))
+        index += 1
+        if !text.Contains(line, ":") continue
+        const cut = texts.Cut(line, ":")
+        const name = texts.Lower(texts.Trim(cut.Before))
+        const value = texts.Trim(cut.After)
+        if name == "upgrade" {
+            found.upgrade = texts.Lower(value) == "websocket"
+        }
+        if name == "connection" {
+            found.connection = text.Contains(texts.Lower(value), "upgrade")
+        }
+        if name == "sec-websocket-version" {
+            found.version = value == "13"
+        }
+        if name == "sec-websocket-key" {
+            found.key = text.Copy(value)
+        }
+        if name == "origin" {
+            found.origin = text.Copy(value)
+        }
+    }
+    found
+}
+
+// Reads the head of an HTTP/1.1 request. A WebSocket upgrade (RFC 6455,
+// section 4.2.1) gets its key; any other request an empty one.
+fn ReadRequest(head String) Result<own Request, String> {
+    const lines = texts.Lines(head)
+    if lines.Len() < 1 return .Err("an empty request")
+    const first = texts.Fields(texts.Trim(lines.At(0)))
+    if first.Len() != 3 || !text.StartsWith(first.At(2), "HTTP/1.") {
+        return .Err("not an HTTP request")
+    }
+    const found = headersOf(lines)
+    var key = text.Copy(found.key)
+    if !(found.upgrade && found.connection && found.version) {
+        key = ""
+    }
+    .Ok(own Request {
+        Method = text.Copy(first.At(0))
+        Path = text.Copy(first.At(1))
+        Key = key
+        Origin = text.Copy(found.origin)
+    })
+}
+
+// Returns the Sec-WebSocket-Accept value for a key.
+fn AcceptOf(key String) Result<String, String> {
+    const guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    const digest = crypto.Sha1(bytes.FromText(key + guid)) else {
+        return .Err("SHA-1 failed")
+    }
+    const encoded = bytes.EncodeBase64(digest) else {
+        return .Err("base64 failed")
+    }
+    .Ok(encoded)
+}
+
+// Returns the response that accepts an upgrade with `key`.
+fn Accepting(key String) Result<String, String> {
+    if text.ByteLen(key) == 0 return .Err("not a WebSocket upgrade")
+    const accept = AcceptOf(key) else reason {
+        return .Err(reason)
+    }
+    .Ok(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+        "Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept +
+        "\r\n\r\n"
+    )
+}

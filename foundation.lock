@@ -1,0 +1,8 @@
+format foundation.lock/v1
+root websocket 0.1.0
+target linux
+package crypto 0.1.4 sha256:ba323472bf47e44f918573ebc11708a70e1eddadc55b640b4823f37afd8da624 registry foundation
+package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+edge crypto texts
+edge websocket crypto
+edge websocket texts

@@ -1,0 +1,228 @@
+package websocket
+
+import std.bytes
+
+// Returns the opcode of a text message.
+fn Text() u64 {
+    1
+}
+
+// Returns the opcode of a binary message.
+fn Binary() u64 {
+    2
+}
+
+// Returns the opcode of a close frame.
+fn Close() u64 {
+    8
+}
+
+// Returns the opcode of a ping.
+fn Ping() u64 {
+    9
+}
+
+// Returns the opcode of a pong.
+fn Pong() u64 {
+    10
+}
+
+// One whole message, or one control frame.
+struct Message {
+    // Holds the opcode: `Text()`, `Binary()`, `Close()`, `Ping()` or
+    // `Pong()`.
+    Kind u64
+    // Holds the payload, unmasked.
+    Data own bytes.Bytes
+}
+
+// Reads the frames a client sends (RFC 6455, section 5): every frame must
+// be masked, and fragments of a message are joined.
+struct Reader {
+    pending own bytes.Bytes
+    message own bytes.Bytes
+    kind u64
+    limit u64
+
+    // Adds bytes that arrived.
+    fn Feed(&self, data bytes.Bytes) void {
+        var out = builderFor(lengthOf(self.pending) + lengthOf(data))
+        put(&out, self.pending)
+        put(&out, data)
+        self.pending = finished(&out)
+    }
+
+    // Returns the next whole message, nothing while one is not whole, or
+    // an error when the client broke the protocol.
+    fn Next(&self) Result<Option<own Message>, String> {
+        while true {
+            const step = self.frame() else reason {
+                return .Err(reason)
+            }
+            match step {
+                None: {
+                    return .Ok(.None)
+                }
+                Some(found): {
+                    if found.Kind != 0 return .Ok(.Some(found))
+                }
+            }
+        }
+        .Ok(.None)
+    }
+
+    // Takes one frame; a fragment that does not end a message comes back
+    // with kind zero.
+    fn frame(&self) Result<Option<own Message>, String> {
+        const data = copied(self.pending)
+        const read = headOf(data, self.limit) else reason {
+            return .Err(reason)
+        }
+        const head = match read {
+            Some(found): found
+            None: {
+                return .Ok(.None)
+            }
+        }
+        const payload = unmasked(data, head.at, head.length)
+        const rest = slice(data, head.at + 4 + head.length, lengthOf(data))
+        const left = rest else reason {
+            return .Err(reason)
+        }
+        self.pending = left
+        if head.opcode >= 8 {
+            if !head.final || head.length > 125 {
+                return .Err("a fragmented or long control frame")
+            }
+            return .Ok(.Some(own Message { Kind = head.opcode Data = payload }))
+        }
+        self.fragment(head.opcode, head.final, payload)
+    }
+
+    fn fragment(
+        &self,
+        opcode u64,
+        final bool,
+        payload bytes.Bytes
+    ) Result<Option<own Message>, String> {
+        if opcode != 0 {
+            if self.kind != 0 return .Err("a new message inside another")
+            if opcode != Text() && opcode != Binary() {
+                return .Err("an unknown opcode")
+            }
+            self.kind = opcode
+            self.message = bytes.FromText("")
+        }
+        if self.kind == 0 return .Err("a continuation without a message")
+        const held = lengthOf(self.message)
+        if held + lengthOf(payload) > self.limit {
+            return .Err("a message larger than the limit")
+        }
+        var grown = builderFor(held + lengthOf(payload))
+        put(&grown, self.message)
+        put(&grown, payload)
+        self.message = finished(&grown)
+        if !final {
+            const none = bytes.FromText("")
+            return .Ok(.Some(own Message { Kind = 0 Data = none }))
+        }
+        const kind = self.kind
+        self.kind = 0
+        const whole = copied(self.message)
+        self.message = bytes.FromText("")
+        .Ok(.Some(own Message { Kind = kind Data = whole }))
+    }
+}
+
+// The head of one frame: what it is, how long its payload is and where
+// its mask starts.
+struct frameHead {
+    opcode u64
+    final bool
+    length u64
+    at u64
+}
+
+// Reads the head of the first frame; nothing while it is not whole with
+// its payload.
+fn headOf(data bytes.Bytes, limit u64) Result<Option<frameHead>, String> {
+    const size = lengthOf(data)
+    if size < 2 return .Ok(.None)
+    const first = byteAt(data, 0)
+    const second = byteAt(data, 1)
+    if (first & 112) != 0 return .Err("a frame with reserved bits")
+    if (second & 128) == 0 return .Err("an unmasked frame from a client")
+    const at = maskAt(second & 127)
+    if size < at return .Ok(.None)
+    const length = payloadLength(data, second & 127)
+    if length > limit return .Err("a frame larger than the limit")
+    if size < at + 4 + length return .Ok(.None)
+    .Ok(.Some(frameHead {
+        opcode = first & 15
+        final = (first & 128) != 0
+        length = length
+        at = at
+    }))
+}
+
+fn maskAt(short u64) u64 {
+    if short == 126 return 4
+    if short == 127 return 10
+    2
+}
+
+fn payloadLength(data bytes.Bytes, short u64) u64 {
+    if short == 126 return bigEndian(data, 2, 2)
+    if short == 127 return bigEndian(data, 2, 8)
+    short
+}
+
+fn unmasked(data bytes.Bytes, at u64, length u64) own bytes.Bytes {
+    var plain = builderFor(length)
+    var index u64 = 0
+    while index < length {
+        const mask = byteAt(data, at + index % 4)
+        putBig(&plain, byteAt(data, at + 4 + index) ^ mask, 1)
+        index += 1
+    }
+    finished(&plain)
+}
+
+// Starts reading the frames of one client, refusing any message larger
+// than `limit` bytes.
+fn NewReader(limit u64) own Reader {
+    own Reader {
+        pending = bytes.FromText("")
+        message = bytes.FromText("")
+        kind = 0
+        limit = limit
+    }
+}
+
+// Writes one unmasked frame, as a server sends it.
+fn Frame(kind u64, payload bytes.Bytes) own bytes.Bytes {
+    const size = lengthOf(payload)
+    var out = builderFor(size + 10)
+    putBig(&out, 128 | kind, 1)
+    if size < 126 {
+        putBig(&out, size, 1)
+    }
+    if size >= 126 && size < 65536 {
+        putBig(&out, 126, 1)
+        putBig(&out, size, 2)
+    }
+    if size >= 65536 {
+        putBig(&out, 127, 1)
+        putBig(&out, size, 8)
+    }
+    put(&out, payload)
+    finished(&out)
+}
+
+// Writes a close frame with a status code.
+fn CloseFrame(code u64) own bytes.Bytes {
+    var out = builderFor(2)
+    putBig(&out, code, 2)
+    const payload = finished(&out)
+    Frame(Close(), payload)
+}

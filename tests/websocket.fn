@@ -1,0 +1,148 @@
+package websocket
+
+import std.bytes
+import std.env
+import std.format
+import std.fs
+import std.parse
+import std.text
+import texts
+
+fn hexOf(value String) own bytes.Bytes {
+    const read = texts.FromHex(value) else {
+        panic("bad hex")
+    }
+    read
+}
+
+fn vectors(kind String) texts.List {
+    var out = texts.NewList()
+    const content = fs.ReadTextSync("testdata/vectors.txt", 4194304) else {
+        return out
+    }
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if text.StartsWith(line, kind + " ") {
+            out.Append(text.Copy(line))
+        }
+    }
+    out
+}
+
+test "a gobwas/ws upgrade is read and accepted as gobwas/ws accepts it" {
+    const f = texts.Fields(vectors("request").At(0))
+    const head = hexOf(f.At(1))
+    expect(HeadSize(head) == lengthOf(head))
+    const written = head.Text() else {
+        panic("not text")
+    }
+    const request = ReadRequest(written) else reason {
+        panic(reason)
+    }
+    expect(request.Method == "GET")
+    expect(request.Path == "/signal")
+    const response = Accepting(request.Key) else reason {
+        panic(reason)
+    }
+    expect(text.Contains(response, "Sec-WebSocket-Accept: " + f.At(2) + "\r\n"))
+    const plain = ReadRequest("GET / HTTP/1.1\r\nHost: x\r\n\r\n") else reason {
+        panic(reason)
+    }
+    expect(plain.Key == "")
+    expect(HeadSize(bytes.FromText("GET / HTTP/1.1\r\nHost: x\r\n")) == 0)
+}
+
+test "frames gobwas/ws masked come back as whole messages, in pieces" {
+    const stream = hexOf(texts.Fields(vectors("stream").At(0)).At(1))
+    const expected = vectors("expect")
+    var reader = NewReader(1048576)
+    var seen = 0
+    var at u64 = 0
+    const size = lengthOf(stream)
+    while at < size {
+        var end = at + 7
+        if end > size {
+            end = size
+        }
+        const piece = slice(stream, at, end) else reason {
+            panic(reason)
+        }
+        reader.Feed(piece)
+        at = end
+        while true {
+            const next = reader.Next() else reason {
+                panic(reason)
+            }
+            const message = match next {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            const f = texts.Fields(expected.At(seen))
+            seen += 1
+            expect(format.U64(message.Kind) == f.At(1))
+            expect(texts.Hex(message.Data) == f.At(2))
+        }
+    }
+    expect(seen == expected.Len())
+}
+
+test "server frames are read by gobwas/ws" {
+    var lines = ""
+    const sizes = "0 5 125 126 65535 65536"
+    const listed = texts.Fields(sizes)
+    var index = 0
+    while index < listed.Len() {
+        const size = parse.U64(listed.At(index)) else {
+            panic("bad size")
+        }
+        index += 1
+        var payload = builderFor(size)
+        var at u64 = 0
+        while at < size {
+            putBig(&payload, at % 251, 1)
+            at += 1
+        }
+        const data = finished(&payload)
+        const frame = Frame(Binary(), data)
+        const fields = texts.Hex(data) + " " + texts.Hex(frame)
+        lines = lines + "frame 2 " + fields + "\n"
+    }
+    const closing = CloseFrame(1000)
+    lines = lines + "frame 8 03e8 " + texts.Hex(closing) + "\n"
+    const target = env.Get("WEBSOCKET_REPORT") else {
+        return
+    }
+    match target {
+        Some(path): {
+            // A missing report fails the check that reads it.
+            discard fs.WriteTextAtomic(path, lines, 16777216)
+        }
+        None: {}
+    }
+}
+
+test "broken frames are refused" {
+    var unmasked = NewReader(1024)
+    unmasked.Feed(hexOf("810568656c6c6f"))
+    match unmasked.Next() {
+        Ok(found): panic("read an unmasked frame")
+        Err(reason): expect(reason == "an unmasked frame from a client")
+    }
+    var large = NewReader(4)
+    large.Feed(hexOf("8185000000006868686868"))
+    match large.Next() {
+        Ok(found): panic("read past the limit")
+        Err(reason): {}
+    }
+    var stray = NewReader(1024)
+    stray.Feed(hexOf("80810000000041"))
+    match stray.Next() {
+        Ok(found): panic("read a stray continuation")
+        Err(reason): {}
+    }
+}

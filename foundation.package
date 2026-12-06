@@ -1,0 +1,10 @@
+format foundation.package/v1
+name websocket
+version 0.1.0
+sdk ^1.2.0
+fcs strict
+source src
+target linux
+test_source tests
+dependency crypto ^0.1.4 registry foundation
+dependency texts ^0.1.8 registry foundation
